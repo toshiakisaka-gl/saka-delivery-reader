@@ -1651,10 +1651,18 @@ const LINE_RE_GRAMS = /(@)?\s*(\d+(?:\.\d+)?)\s*g\b\s*(?:\(\s*(\d+(?:\.\d+)?)\s*
 const LINE_REPAIR_KW = ['サイズ直し','修理','メッキ','仕上げ','クリアのみ','返却','リフォーム','磨き','洗浄','新品'];
 const LINE_PART_RE = /(パーツ|ポスト|キャッチ|金具|アジャスター|チェーン|丸カン)/;
 
+// レーザー刻印などの特注の加工。上の商品の原価には入れず、修理・加工の行として別に残す（2026/12/6 本人が決定）
+const LINE_ENGRAVE_RE = /(刻印|レーザー)/;
+
+// 工場は 022-RD を「0022-RD」のように4けたで書くことがある → 頭の0を1つ取る（2026/12/6）
+const LINE_CODE_RE = /^\d{2,4}-/;
+function normalizeFactoryCode(code) { return String(code || '').replace(/^0(\d{3}-)/, '$1'); }
+
 function lineKind(t) {
   if (/^地金/.test(t)) return 'metal';
   if (/^ルース/.test(t)) return 'loose';
-  if (/^\d{2,3}-/.test(t)) return 'product';
+  if (LINE_ENGRAVE_RE.test(t) && !LINE_CODE_RE.test(t)) return 'engrave';
+  if (LINE_CODE_RE.test(t)) return 'product';
   if (LINE_PART_RE.test(t)) return 'part';
   return 'product';
 }
@@ -1676,14 +1684,14 @@ function sizeNum(s) { const n = parseFloat(String(s).replace(/[^\d.]/g, '')); re
 
 function newProductItem(line) {
   const t = line.text;
-  const startsCode = /^\d{2,3}-/.test(t);
+  const startsCode = LINE_CODE_RE.test(t);
   const isRepair = LINE_REPAIR_KW.some(k => t.replace(/クリアメッキ/g, '').includes(k));
   let model = t;
   let rest = '';
   if (startsCode && !isRepair) {
-    const first = t.split(' ')[0];
-    model = first.split('#')[0];
-    rest = t.slice(model.length);
+    const first = t.split(' ')[0].split('#')[0];
+    rest = t.slice(first.length);
+    model = normalizeFactoryCode(first);
   } else if (startsCode) {
     rest = t.slice(t.split(' ')[0].split('#')[0].length);
   }
@@ -1800,6 +1808,19 @@ function linesToInvoice(inv) {
       if (cur) finishMetal(cur, checks);
       cur = newProductItem(l);
       items.push(cur);
+    } else if (kind === 'engrave') {
+      // 刻印などの特注の加工：上の商品の名前を付けて、修理・加工の行として別に残す（上の商品の原価には足さない）
+      const it = newProductItem(l);
+      it.model = (cur ? cur.model + ' ' : '') + l.text;
+      it.repair_type = 'repair';
+      it.sizes = cur ? cur.sizes.slice(0, 1) : [];
+      it.metal_type = null;
+      it.metal_grams_per_unit = null; it.metal_grams_display = null; it.metal_grams_cost = null; it.metal_grams_total = null; it.metal_amount = null;
+      if (!it.note && cur) it.note = cur.note;
+      it._fixedModel = true;
+      items.push(it);
+      checks.push(`ℹ NO.${l.no}「${l.text}」（${fmt(amount)}円）は、${cur ? cur.model + ' の' : ''}修理・加工の行として別に残しました（商品の原価には入れていません）`);
+      // cur はそのまま（このあとの地金の行は上の商品のもの）
     } else if (!cur) {
       // 上に商品がない地金・ルース・パーツ → そのまま1件にして知らせる
       const it = newProductItem(l);
@@ -2621,6 +2642,8 @@ async function prepareItems(data) {
   for (let i = 0; i < items.length; i++) {
     const it = items[i];
     if (it._mergedAway) continue;
+    // 刻印などの加工の行は、型番の確認をしない（「022-RD レーザー刻印」が 022-RD に変わらないように）
+    if (it._fixedModel) { it._alias = { model: it.model, isCorrection: false }; continue; }
     const res = await resolveAlias(it.model || '', { items, idx: i });
     if (res && res.mergeTo !== undefined) {
       const t = items[res.mergeTo];
