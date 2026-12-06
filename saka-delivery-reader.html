@@ -3184,7 +3184,8 @@ function exportProductReport() {
       }
     });
   });
-  const hdr = ['SAKA型番','累計納品','平均製作費','平均地金代','平均ルース代','平均原価','号サイズ','平均地金量(g)','平均原価（サイズ別）','1号増加グラム','1号増加円'];
+  const sizeSlopesForCsv = computeSizeSlopes();
+  const hdr = ['SAKA型番','累計納品','平均製作費','平均地金代','平均ルース代','平均原価','号サイズ','平均地金量(g)','平均原価（サイズ別）','1号増加グラム（全データの傾き）','1号増加円（今の単価×1.08）'];
   const lines = [hdr.join(',')];
   Object.keys(products).sort().forEach(pk => {
     const p = products[pk];
@@ -3201,10 +3202,12 @@ function exportProductReport() {
         const d = p.sizes[sz];
         const avgG = (d.grams.reduce((s,v)=>s+v,0)/d.grams.length).toFixed(2);
         const avgC = Math.round(d.cost.reduce((s,v)=>s+v,0)/d.cost.length);
+        // 1号あたりは、全金種・全サイズから出した傾き × 今の地金単価 × 1.08（2026/12/6〜。号数別原価と同じ）
         let perG='', perC='';
-        if (prevSz) {
-          const diff = parseFloat(sz.replace('#','')) - parseFloat(prevSz.replace('#',''));
-          if (diff>0) { perG=((parseFloat(avgG)-prevG)/diff).toFixed(3); perC=Math.round((avgC-prevC)/diff); }
+        if (i===0) {
+          const sl = sizeSlopesForCsv[sizeBaseModel(pk)];
+          const mt = sizeRowMetal({ sakaModel: pk });
+          if (sl && mt && sl.quality !== 'ng') { const rr = sizeSlopeFor(sl, mt); perG = rr.gPer.toFixed(3); perC = rr.yenPer !== null ? rr.yenPer : ''; }
         }
         if (i===0) lines.push([pk,p.qty,avgMaking,avgMetal,avgLoose,avgCost,sz,avgG,avgC,perG,perC].join(','));
         else lines.push(['','','','','','',sz,avgG,avgC,perG,perC].join(','));
@@ -4323,85 +4326,147 @@ function deleteMetalPurchase(idx) {
 }
 
 // ==================== 号数別原価 ====================
-function renderSizeChart(body) {
-  // 型番×サイズ別の平均グラム・平均原価
-  const data = {};
+// 1号あたりの増え方は「グラム」を基準にして、今の地金単価で円にする（2026/12/6 本人と決定）。
+// ・同じ型番なら金種が違っても大きさ（体積）はほぼ同じ → グラムを比重で割って体積にし、全金種のデータをまとめて使う
+// ・号数ごとの平均を隣と比べるのではなく、全部のデータから「号数と体積」のいちばん合う直線を引き、その傾きを使う
+//   （磨きのばらつきで重さが逆転するサイズがあっても、全体の流れで判断できる）
+// ・円 ＝ 1号あたりのグラム × 今の地金単価（設定の地金単価マスタ）× 1.08（ロス）。価格の付け方と同じ式
+const SIZE_METALS = {
+  SV: { label: 'SV925', density: 10.4, priceKey: 'SV925' },
+  K10: { label: 'K10', density: 11.6, priceKey: 'K10YG' },
+  K18: { label: 'K18', density: 15.5, priceKey: 'K18YG' },
+  PT: { label: 'Pt900', density: 21.4, priceKey: 'PT900' }
+};
+const SIZE_LOSS = 1.08;
+
+function sizeRowMetal(r) {
+  const suf = String(r.metalSuffix || '').toUpperCase();
+  const model = String(r.sakaModel || '').toUpperCase();
+  const mt = String(r.metalType || '').toUpperCase();
+  if (suf === '-10' || /-10$/.test(model) || /K10/.test(mt)) return 'K10';
+  if (suf === '-18' || /-18$/.test(model) || /K18/.test(mt)) return 'K18';
+  if (suf === '-PT' || /-PT$/.test(model) || /PT/.test(mt)) return 'PT';
+  if (/^-SV/.test(suf) || /-SV(-C)?$/.test(model) || /SV/.test(mt)) return 'SV';
+  return null;
+}
+function sizeBaseModel(model) {
+  return String(model || '').trim().replace(/-(?:10|18|PT|SV-C|SV)$/i, '');
+}
+function sizeNumOf(s) {
+  const n = parseFloat(String(s || '').replace(/[^\d.]/g, ''));
+  return isNaN(n) ? null : n;
+}
+
+// 型番（おおもと）ごとに、1号あたりの体積の増え方を出す
+function computeSizeSlopes() {
+  const groups = {};
   for (const entry of history) {
-    for (const r of (entry.rows||[])) {
-      if (!r.size) continue;
-      const pk = r.sakaModel||'不明';
-      if (!data[pk]) data[pk] = {};
-      if (!data[pk][r.size]) data[pk][r.size] = { grams:[], metalAmt:[], making:[], cost:[] };
-      data[pk][r.size].grams.push(r.metalGrams||0);
-      data[pk][r.size].metalAmt.push(r.metalAmount||0);
-      data[pk][r.size].making.push(r.makingUnit||0);
-      data[pk][r.size].cost.push(r.costTotal||0);
+    for (const r of (entry.rows || [])) {
+      if (r.isRepair || r.isLinkedAway) continue;
+      const x = sizeNumOf(r.size);
+      const g = parseFloat(r.metalGramsCost || r.metalGrams) || 0;
+      const metal = sizeRowMetal(r);
+      if (x === null || g <= 0 || !metal) continue;
+      const base = sizeBaseModel(r.sakaModel);
+      if (!base) continue;
+      (groups[base] = groups[base] || []).push({ x, g, metal, v: g / SIZE_METALS[metal].density });
     }
   }
+  const out = {};
+  Object.keys(groups).forEach(base => {
+    const pts = groups[base];
+    const xs = [...new Set(pts.map(p => p.x))];
+    if (xs.length < 2) return;
+    const n = pts.length;
+    const mx = pts.reduce((s, p) => s + p.x, 0) / n;
+    const mv = pts.reduce((s, p) => s + p.v, 0) / n;
+    let sxx = 0, sxv = 0, svv = 0;
+    pts.forEach(p => { sxx += (p.x - mx) ** 2; sxv += (p.x - mx) * (p.v - mv); svv += (p.v - mv) ** 2; });
+    if (sxx <= 0) return;
+    const slope = sxv / sxx;                       // 1号あたりの体積（cm3）
+    const r2 = svv > 0 ? (sxv * sxv) / (sxx * svv) : 0;
+    const span = Math.max(...xs) - Math.min(...xs);
+    let quality;
+    if (slope <= 0) quality = 'ng';
+    else if (n >= 8 && xs.length >= 4 && span >= 4) quality = 'good';
+    else if (n >= 4 && xs.length >= 3) quality = 'ok';
+    else quality = 'few';
+    const metals = [...new Set(pts.map(p => p.metal))];
+    out[base] = { base, slope, r2, n, sizes: xs.length, span, quality, metals, pts };
+  });
+  return out;
+}
 
-  const pkeys = Object.keys(data).sort();
-  if (!pkeys.length) { body.innerHTML = '<div class="empty-state">サイズデータがありません</div>'; return; }
+// 金種ごとの「1号あたりのグラム」と「1号あたりの原価（今の単価）」
+function sizeSlopeFor(s, metal) {
+  const m = SIZE_METALS[metal];
+  const gPer = s.slope * m.density;
+  const price = getMetalPrice(m.priceKey);
+  const yenPer = price > 0 ? Math.round(gPer * price * SIZE_LOSS) : null;
+  return { gPer, price, yenPer };
+}
 
-  body.innerHTML = '';
-  pkeys.forEach(pk => {
-    const sizes = Object.keys(data[pk]).sort((a,b) => {
-      const na = parseFloat(a.replace('#','')), nb = parseFloat(b.replace('#',''));
-      return na - nb;
-    });
-    if (sizes.length < 2) return; // 1サイズのみはスキップ
+function sizeQualityLabel(q) {
+  return q === 'good' ? '<span style="color:var(--success)">◎ データ十分</span>'
+    : q === 'ok' ? '<span style="color:#2d6a4f">○ だいたい</span>'
+    : q === 'few' ? '<span style="color:var(--warn)">△ 参考（データが少ない）</span>'
+    : '<span style="color:var(--danger)">✕ 目安にならない（号数で重さが増えていない）</span>';
+}
 
+function renderSizeChart(body) {
+  const slopes = computeSizeSlopes();
+  const bases = Object.keys(slopes).sort();
+  if (!bases.length) { body.innerHTML = '<div class="empty-state">サイズデータがありません</div>'; return; }
+
+  const th = 'padding:7px 12px;font-size:11px;color:var(--text-sub);border-bottom:1px solid var(--border)';
+  const td = 'padding:7px 12px';
+  let html = '<p style="font-size:12px;color:var(--text-sub);line-height:1.7;margin:0 0 12px">'
+    + '1号あたりの増え方は、同じ型番の<b>全金種・全サイズ</b>の納品データから「号数と大きさ（グラム÷比重）」の流れを出し、金種ごとのグラムに直しています。'
+    + '原価は <b>1号あたりのグラム × 今の地金単価（設定の地金単価マスタ）× 1.08</b> です。昔の地金代や手持ちの地金の分は使っていません。'
+    + '<br>金種の読めなかった行（型番の最後に金種がないもの）と修理・加工の行は除いています。</p>';
+  body.innerHTML = html;
+
+  bases.forEach(base => {
+    const s = slopes[base];
     const card = document.createElement('div');
     card.style.cssText = 'border:1px solid var(--border);border-radius:4px;margin-bottom:12px;overflow:hidden';
-
-    let html = '<div style="padding:10px 14px;background:var(--bg);font-weight:500;font-size:13px;border-bottom:1px solid var(--border)">' + pk + '</div>'
+    let h = '<div style="padding:10px 14px;background:var(--bg);font-weight:500;font-size:13px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap">'
+      + '<span>' + escHtml(base) + '</span><span style="font-size:11px;font-weight:400">' + sizeQualityLabel(s.quality)
+      + ' <span style="color:var(--text-sub)">（' + s.n + '件・' + s.sizes + 'サイズ）</span></span></div>'
       + '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr style="background:var(--surface)">'
-      + '<th style="padding:7px 12px;text-align:left;font-size:11px;color:var(--text-sub);border-bottom:1px solid var(--border)">号サイズ</th>'
-      + '<th style="padding:7px 12px;text-align:right;font-size:11px;color:var(--text-sub);border-bottom:1px solid var(--border)">平均地金量</th>'
-      + '<th style="padding:7px 12px;text-align:right;font-size:11px;color:var(--text-sub);border-bottom:1px solid var(--border)">平均地金代</th>'
-      + '<th style="padding:7px 12px;text-align:right;font-size:11px;color:var(--text-sub);border-bottom:1px solid var(--border)">平均製作費</th>'
-      + '<th style="padding:7px 12px;text-align:right;font-size:11px;color:var(--text-sub);border-bottom:1px solid var(--border)">平均原価</th>'
-      + '<th style="padding:7px 12px;text-align:right;font-size:11px;color:var(--text-sub);border-bottom:1px solid var(--border)">1号あたり増加</th>'
-      + '<th style="padding:7px 12px;text-align:right;font-size:11px;color:var(--text-sub);border-bottom:1px solid var(--border)">サンプル数</th>'
+      + '<th style="' + th + ';text-align:left">金種</th>'
+      + '<th style="' + th + ';text-align:right">1号あたりのグラム</th>'
+      + '<th style="' + th + ';text-align:right">今の地金単価</th>'
+      + '<th style="' + th + ';text-align:right">1号あたりの原価</th>'
+      + '<th style="' + th + ';text-align:right">この金種のデータ</th>'
       + '</tr></thead><tbody>';
-
-    let prevSize = null, prevCost = null, prevGrams = null;
-    sizes.forEach(sz => {
-      const d = data[pk][sz];
-      const avg = arr => arr.length ? Math.round(arr.reduce((s,v)=>s+v,0)/arr.length) : 0;
-      const avgG = arr => arr.length ? (arr.reduce((s,v)=>s+v,0)/arr.length) : 0;
-      const avgGrams = avgG(d.grams);
-      const avgMetal = avg(d.metalAmt);
-      const avgMaking = avg(d.making);
-      const avgCost = avg(d.cost);
-      const n = d.cost.length;
-
-      // 1号あたり増加（前サイズとの差÷号数差）
-      let perSize = '—';
-      if (prevSize !== null && prevCost !== null) {
-        const sizeNum = parseFloat(sz.replace('#',''));
-        const prevNum = parseFloat(prevSize.replace('#',''));
-        const diff = sizeNum - prevNum;
-        if (diff > 0) {
-          const costDiff = avgCost - prevCost;
-          const gramDiff = avgGrams - prevGrams;
-          perSize = '+' + fmt(Math.round(costDiff/diff)) + '円 / +' + (gramDiff/diff).toFixed(2) + 'g';
-        }
-      }
-
-      html += '<tr style="border-bottom:1px solid var(--border-light)">'
-        + '<td style="padding:7px 12px;font-weight:500">' + sz + '</td>'
-        + '<td style="padding:7px 12px;text-align:right">' + avgGrams.toFixed(2) + 'g</td>'
-        + '<td style="padding:7px 12px;text-align:right">' + fmt(avgMetal) + '円</td>'
-        + '<td style="padding:7px 12px;text-align:right">' + fmt(avgMaking) + '円</td>'
-        + '<td style="padding:7px 12px;text-align:right;font-weight:500">' + fmt(avgCost) + '円</td>'
-        + '<td style="padding:7px 12px;text-align:right;font-size:11px;color:var(--text-sub)">' + perSize + '</td>'
-        + '<td style="padding:7px 12px;text-align:right;color:var(--text-sub)">' + n + '件</td>'
+    const order = ['K18', 'K10', 'PT', 'SV'];
+    order.filter(m => s.metals.includes(m)).forEach(m => {
+      const r = sizeSlopeFor(s, m);
+      const cnt = s.pts.filter(p => p.metal === m).length;
+      const ng = s.quality === 'ng';
+      h += '<tr style="border-bottom:1px solid var(--border-light)">'
+        + '<td style="' + td + ';font-weight:500">' + SIZE_METALS[m].label + '</td>'
+        + '<td style="' + td + ';text-align:right">' + (ng ? '—' : '+' + r.gPer.toFixed(2) + 'g') + '</td>'
+        + '<td style="' + td + ';text-align:right;color:var(--text-sub)">' + (r.price > 0 ? fmt(r.price) + '円/g' : '未設定') + '</td>'
+        + '<td style="' + td + ';text-align:right;font-weight:500">' + (ng ? '—' : (r.yenPer !== null ? '+' + fmt(r.yenPer) + '円' : '単価未設定')) + '</td>'
+        + '<td style="' + td + ';text-align:right;color:var(--text-sub)">' + cnt + '件</td>'
         + '</tr>';
-
-      prevSize = sz; prevCost = avgCost; prevGrams = avgGrams;
     });
-    html += '</tbody></table></div>';
-    card.innerHTML = html;
+    h += '</tbody></table></div>';
+
+    // 号数ごとの実際のグラム（金種別・確認用）
+    const bySize = {};
+    s.pts.forEach(p => { const k = p.metal + '|' + p.x; (bySize[k] = bySize[k] || { metal: p.metal, x: p.x, gs: [] }).gs.push(p.g); });
+    const rows = Object.values(bySize).sort((a, b) => order.indexOf(a.metal) - order.indexOf(b.metal) || a.x - b.x);
+    h += '<details style="padding:6px 14px 10px"><summary style="cursor:pointer;font-size:11px;color:var(--text-sub)">号数ごとの実際のグラムを見る</summary>'
+      + '<table style="border-collapse:collapse;font-size:11px;margin-top:6px"><tbody>'
+      + rows.map(r => '<tr><td style="padding:2px 10px 2px 0">' + SIZE_METALS[r.metal].label + '</td><td style="padding:2px 10px">#' + r.x + '</td>'
+        + '<td style="padding:2px 10px;text-align:right">' + (r.gs.reduce((a, b) => a + b, 0) / r.gs.length).toFixed(2) + 'g</td>'
+        + '<td style="padding:2px 0;color:var(--text-sub)">' + r.gs.length + '件</td></tr>').join('')
+      + '</tbody></table></details>';
+
+    card.innerHTML = h;
     body.appendChild(card);
   });
 }
